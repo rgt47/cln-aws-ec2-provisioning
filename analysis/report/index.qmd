@@ -92,8 +92,12 @@ There are several cloud server hosting options: Microsoft Azure, Oracle,
 Google Cloud, Amazon AWS, Digital Ocean, and Hetzner. Each has its own
 approach to provisioning, and several offer free or low-cost tiers. AWS is
 a reasonable choice for a small custom server: the system is well
-documented and, in my experience, reliable. The AWS free tier includes 750
-hours per month of `t2.micro` instance usage for the first 12 months.
+documented and, in my experience, reliable. AWS free-tier terms have
+changed; accounts created recently may receive credits rather than the
+older 750 monthly hours of `t2.micro`, and AWS pages disagree on when the
+credits expire. Check the Billing console for the plan on your own account
+before assuming a server is free, and create a budget alert first (see
+[Method C](#method-c)).
 
 
 # The Four Pre-Launch Components
@@ -475,7 +479,7 @@ aws ec2 run-instances \
   --image-id "$ami_id" \
   --count 1 \
   --instance-type "$instance_type" \
-  --key-name "$keypair_name" \
+  --key-name "$key_name" \
   --security-group-ids "$security_grp" \
   --subnet-id "$subnet_id" \
   --block-device-mappings \
@@ -532,7 +536,6 @@ echo \
 apt-get update
 apt-get install docker-ce docker-ce-cli \
   containerd.io docker-compose-plugin -y
-su ubuntu -
 usermod -aG docker ubuntu
 ```
 
@@ -540,6 +543,320 @@ usermod -aG docker ubuntu
 The startup script runs as root on first boot only. If it fails, check
 `/var/log/cloud-init-output.log` on the instance for debugging output.
 :::
+
+::: {.callout-warning}
+An earlier version of this script contained the line `su ubuntu -` before
+`usermod`. In a script run by root, that line starts a new login shell
+and the commands after it do not run as intended, so it was removed. The
+Docker repository setup above also uses the older `docker.list` and
+`gpg --dearmor` steps. Docker's current Ubuntu instructions use a
+`docker.sources` file in DEB822 format; the version in
+[Method C](#method-c) below uses it and was run successfully.
+:::
+
+
+# Method C: One Script, Run and Checked in December 2026 {#method-c}
+
+The four scripts above were written in May 2026 and several details
+have since changed. This section records a later run, on 9 December 2026,
+in which every command below was executed and its result checked. Resource
+ids, the account number and addresses are replaced with placeholders. The
+target was one `t3.small` instance running Ubuntu 24.04 in `us-west-1`,
+reached at a subdomain of `rgtlab.org`.
+
+## Step 1: Confirm the account and set a budget alert first
+
+```sh
+aws sts get-caller-identity
+```
+
+This prints the account number and the IAM user, which confirms the
+credentials belong to the account intended. Then create a monthly budget
+before any resource exists. Save the following as `budget.json`:
+
+```json
+{
+  "Budget": {
+    "BudgetName": "ec2-app-monthly",
+    "BudgetType": "COST",
+    "TimeUnit": "MONTHLY",
+    "BudgetLimit": { "Amount": "30", "Unit": "USD" }
+  },
+  "NotificationsWithSubscribers": [
+    {
+      "Notification": {
+        "NotificationType": "ACTUAL",
+        "ComparisonOperator": "GREATER_THAN",
+        "Threshold": 80,
+        "ThresholdType": "PERCENTAGE"
+      },
+      "Subscribers": [
+        { "SubscriptionType": "EMAIL", "Address": "you@example.org" }
+      ]
+    }
+  ]
+}
+```
+
+```sh
+aws budgets create-budget --account-id ACCOUNT_ID \
+  --cli-input-json file://budget.json
+aws budgets describe-budgets --account-id ACCOUNT_ID \
+  --query 'Budgets[].[BudgetName,BudgetLimit.Amount]' --output text
+```
+
+The call needed no region option, and `describe-budgets` listed the new
+budget with a limit of 30. The test of whether the alert email arrives
+was not run. The estimate behind the limit was about US$24.63 per month:
+US$18.10 for the instance, US$3.65 for the public address and US$2.88 for a
+30 GB `gp3` volume, from the AWS Price List API and the VPC pricing page.
+
+## Step 2: Encrypt new volumes by default
+
+The EBS documentation does not say that `Encrypted=true` in a
+`run-instances` mapping encrypts a root volume whose image snapshot is
+unencrypted. Turning on encryption by default for the region removes the
+question:
+
+```sh
+aws ec2 enable-ebs-encryption-by-default --region us-west-1
+aws ec2 get-ebs-encryption-by-default --region us-west-1
+```
+
+This is an account-wide setting for the region, so it affects every new
+volume there, not only this project's. The second command returned
+`true`, and the default key was the AWS-managed `alias/aws/ebs`. After the
+launch, `describe-volumes` showed the root volume as encrypted.
+
+## Step 3: Dry-run every write call
+
+Each `aws ec2` write command accepts `--dry-run`. A permitted request
+returns an error that reads 'Request would have succeeded, but DryRun flag
+is set' (the code is `DryRunOperation`); a missing permission returns
+`UnauthorizedOperation`.
+
+```sh
+AMI=/aws/service/canonical/ubuntu/server/24.04/stable/current
+AMI=$AMI/amd64/hvm/ebs-gp3/ami-id
+aws ec2 run-instances --dry-run --count 1 --instance-type t3.small \
+  --image-id "resolve:ssm:$AMI" \
+  --metadata-options 'HttpTokens=required,HttpEndpoint=enabled' \
+  --block-device-mappings \
+  'DeviceName=/dev/sda1,Ebs={VolumeSize=30,VolumeType=gp3}' \
+  --disable-api-termination \
+  --user-data fileb://cloud-init.sh
+aws ec2 create-security-group --dry-run --group-name app-sg \
+  --description 'app' --vpc-id VPC_ID
+aws ec2 allocate-address --dry-run --domain vpc
+aws ec2 create-key-pair --dry-run --key-name app-key
+```
+
+All four returned `DryRunOperation`. Three points about what this does
+and does not show:
+
+- The `resolve:ssm:` prefix lets `--image-id` read the current Ubuntu image
+  from Canonical's public parameter, so no stale image id is stored in a
+  script. The path resolved in `us-west-1`.
+- A dry run does not exercise the contents of the user-data file, so the
+  bootstrap script is still untested at this point.
+- Route 53 has no dry run. Permission to change a record is untested until
+  the real change.
+
+## Step 4: Create the resources in one script
+
+The script below replaces Scripts 1 to 3. It refuses to run if the key
+file or the output file already exists, stops on the first error, and
+captures each id with `--query` instead of the interactive `read` prompt
+that Script 3 uses. Port 22 is open only to the operator's current public
+address.
+
+```sh
+#!/bin/bash
+set -euo pipefail
+export AWS_DEFAULT_REGION=us-west-1
+KEY=$HOME/.ssh/app-key.pem
+OUT=./provision.out
+[ ! -e "$KEY" ] || { echo "refusing: $KEY exists" >&2; exit 1; }
+[ ! -e "$OUT" ] || { echo "refusing: $OUT exists" >&2; exit 1; }
+
+myip=$(curl -fsS https://checkip.amazonaws.com | tr -d '[:space:]')
+
+sg=$(aws ec2 create-security-group --group-name app-sg \
+  --description 'app' --vpc-id VPC_ID \
+  --query GroupId --output text)
+echo "sg=$sg" >> "$OUT"
+aws ec2 authorize-security-group-ingress --group-id "$sg" \
+  --ip-permissions \
+  'IpProtocol=tcp,FromPort=80,ToPort=80,IpRanges=[{CidrIp=0.0.0.0/0}]' \
+  'IpProtocol=tcp,FromPort=443,ToPort=443,IpRanges=[{CidrIp=0.0.0.0/0}]' \
+  'IpProtocol=udp,FromPort=443,ToPort=443,IpRanges=[{CidrIp=0.0.0.0/0}]' \
+  "IpProtocol=tcp,FromPort=22,ToPort=22,IpRanges=[{CidrIp=$myip/32}]" \
+  > /dev/null
+
+aws ec2 create-key-pair --key-name app-key \
+  --query KeyMaterial --output text > "$KEY"
+chmod 400 "$KEY"
+
+ami=/aws/service/canonical/ubuntu/server/24.04/stable/current
+ami=$ami/amd64/hvm/ebs-gp3/ami-id
+iid=$(aws ec2 run-instances --count 1 --instance-type t3.small \
+  --image-id "resolve:ssm:$ami" --key-name app-key \
+  --security-group-ids "$sg" \
+  --metadata-options 'HttpTokens=required,HttpEndpoint=enabled' \
+  --block-device-mappings \
+  'DeviceName=/dev/sda1,Ebs={VolumeSize=30,VolumeType=gp3}' \
+  --disable-api-termination \
+  --tag-specifications \
+  'ResourceType=instance,Tags=[{Key=Name,Value=app}]' \
+  --user-data fileb://cloud-init.sh \
+  --query 'Instances[0].InstanceId' --output text)
+echo "iid=$iid" >> "$OUT"
+aws ec2 wait instance-running --instance-ids "$iid"
+
+alloc=$(aws ec2 allocate-address --domain vpc \
+  --query AllocationId --output text)
+echo "alloc=$alloc" >> "$OUT"
+aws ec2 associate-address --allocation-id "$alloc" \
+  --instance-id "$iid" > /dev/null
+aws ec2 describe-addresses --allocation-ids "$alloc" \
+  --query 'Addresses[0].PublicIp' --output text >> "$OUT"
+aws ec2 describe-volumes \
+  --filters "Name=attachment.instance-id,Values=$iid" \
+  --query 'Volumes[].[VolumeId,Size,Encrypted]' --output text
+```
+
+Choices in this script that differ from the older ones:
+
+- `--metadata-options HttpTokens=required` makes the instance metadata
+  service require version 2 tokens.
+- `--disable-api-termination` stops an accidental terminate. Clear it
+  before teardown.
+- `fileb://` passes the user-data file as raw bytes. The launch accepted
+  it and the script ran.
+- Docker's documentation warns that a published container port bypasses
+  host firewall rules, so the security group is the real boundary. Only
+  the proxy container should publish ports.
+
+The script ran without error. The last command printed one volume of 30
+GB with `Encrypted` set to `True`, with no `Encrypted=true` in the
+request, so the default from Step 2 applied.
+
+## Step 5: The bootstrap script
+
+This replaces Script 4. It uses the DEB822 source format, installs
+unattended security upgrades, and has no `su` line. Save it as
+`cloud-init.sh`:
+
+```sh
+#!/bin/bash
+set -euo pipefail
+export DEBIAN_FRONTEND=noninteractive
+
+apt-get update
+apt-get install -y ca-certificates curl unattended-upgrades
+
+install -m 0755 -d /etc/apt/keyrings
+curl -fsSL https://download.docker.com/linux/ubuntu/gpg \
+  -o /etc/apt/keyrings/docker.asc
+chmod a+r /etc/apt/keyrings/docker.asc
+
+cat > /etc/apt/sources.list.d/docker.sources <<EOF
+Types: deb
+URIs: https://download.docker.com/linux/ubuntu
+Suites: $(. /etc/os-release && echo "${UBUNTU_CODENAME:-$VERSION_CODENAME}")
+Components: stable
+Signed-By: /etc/apt/keyrings/docker.asc
+EOF
+
+apt-get update
+apt-get install -y docker-ce docker-ce-cli containerd.io \
+  docker-buildx-plugin docker-compose-plugin
+
+usermod -aG docker ubuntu
+systemctl enable --now docker
+
+echo 'APT::Periodic::Update-Package-Lists "1";' \
+  > /etc/apt/apt.conf.d/20auto-upgrades
+echo 'APT::Periodic::Unattended-Upgrade "1";' \
+  >> /etc/apt/apt.conf.d/20auto-upgrades
+```
+
+After the instance started, one SSH session ran
+`cloud-init status --wait`, which printed `status: done`, and then
+`docker --version`, `docker compose version`, `docker run --rm hello-world`
+and `uname -m`. Docker 29.10.1 and Compose v5.8.1 were installed,
+`hello-world` ran as the `ubuntu` user without `sudo`, the
+`unattended-upgrades` service was active, and `uname -m` printed `x86_64`.
+The first SSH connection printed a one-time warning that the host key was
+added to the known hosts, which is expected.
+
+## Step 6: Point a subdomain at the server
+
+Use a subdomain, not the apex. The apex record of `rgtlab.org` pointed at
+the site's landing page, and replacing it would have taken that page
+offline. A `CNAME` or `A` record for a new name touches nothing else.
+
+First save a copy of the zone, then change one record, then compare:
+
+```sh
+ZONE=ZONE_ID
+aws route53 list-resource-record-sets --hosted-zone-id "$ZONE" \
+  --output json > zone-before.json
+```
+
+`dns-upsert.json`, with the address filled in from `provision.out`:
+
+```json
+{
+  "Comment": "app host; UPSERT of this one record only",
+  "Changes": [
+    {
+      "Action": "UPSERT",
+      "ResourceRecordSet": {
+        "Name": "app.rgtlab.org",
+        "Type": "A",
+        "TTL": 300,
+        "ResourceRecords": [{ "Value": "ELASTIC_IP" }]
+      }
+    }
+  ]
+}
+```
+
+```sh
+aws route53 change-resource-record-sets --hosted-zone-id "$ZONE" \
+  --change-batch file://dns-upsert.json
+aws route53 list-resource-record-sets --hosted-zone-id "$ZONE" \
+  --output json > zone-after.json
+diff zone-before.json zone-after.json
+dig +short app.rgtlab.org @8.8.8.8
+dig +short rgtlab.org @8.8.8.8
+curl -sI https://rgtlab.org | head -1
+```
+
+The `diff` showed only the added record. The name resolved to the Elastic
+IP at a public resolver. The apex address was unchanged and the landing
+page still returned HTTP 200. The `UPSERT` action creates the record when
+it does not exist and replaces it when it does, so reading the zone first
+matters.
+
+## What this section does not show
+
+- The reverse proxy, the certificate and the password prompt are covered
+  in the companion post on [Hosting a Shiny App in
+  Production](../cln-shiny-docker-caddy-hosting/), which is updated
+  separately.
+- The cost of the first month is an estimate, not a measured bill.
+- Whether the account is on the newer AWS free plan is unresolved: the
+  plan-state API returned 'Missing data for account', and the two AWS pages
+  read disagree on when credits expire.
+- If the operator's public address changes, SSH to the instance stops
+  until the port 22 rule is updated.
+
+To tear down, clear termination protection, terminate the instance,
+delete the DNS record, release the Elastic IP, then delete the security
+group and key pair. Delete the DNS record before releasing the address, so
+the name never points at an address that someone else could receive.
 
 
 # Connecting to the Server
@@ -641,7 +958,12 @@ correctly configured.
    accumulate quickly.
 
 8. **The `--cidr "0.0.0.0/0"` rule opens a port to the entire internet.**
-   Restrict this to the operator's IP in production environments.
+   Open only 80 and 443 that way. Restrict port 22 to the operator's
+   address (`$MYIP/32`); [Method C](#method-c) does this. If the
+   operator's address changes, SSH access stops until the rule is updated.
+
+9. **`su ubuntu -` does not belong in a user-data script.** Run as root,
+   it starts a new shell and the commands after it do not run as intended.
 
 
 # Uninstall / Rollback
@@ -688,8 +1010,10 @@ automation.](media/images/ambiance3.png){.img-fluid height=3.5in}
   subcommand.
 - A security group is a stateful firewall at the instance level, not the
   subnet level. Each rule opens a single port to a specified CIDR range.
-- Elastic IPs are free while associated with a running instance but incur
-  charges when allocated but unused.
+- AWS charges for every public IPv4 address, including an Elastic IP
+  associated with a running instance (US$0.005 per hour, about US$3.65 per
+  month, on the VPC pricing page read in December 2026). An unused one
+  costs the same, so release it as soon as it is not needed.
 - User-data scripts provide a one-shot bootstrap mechanism. For ongoing
   configuration management, tools such as Ansible or cloud-init are more
   appropriate.
@@ -813,7 +1137,8 @@ efficient for any repeated provisioning.
 | Shell | zsh 5.9 |
 | jq | 1.6+ |
 | Homebrew | 4.x |
-| Last verified | 2026-05-17 |
+| AWS CLI (Method C) | 2.x, run 2026-12-09 |
+| Last verified | Methods A and B: 2026-05-17; Method C: 2026-12-09 |
 
 The scripts in this post do not require R or Quarto. They require macOS or
 Linux with bash, Homebrew (macOS) for AWS CLI installation, an active AWS
