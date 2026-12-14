@@ -611,6 +611,16 @@ was not run. The estimate behind the limit was about US$24.63 per month:
 US$18.10 for the instance, US$3.65 for the public address and US$2.88 for a
 30 GB `gp3` volume, from the AWS Price List API and the VPC pricing page.
 
+Five days later I read the budget back. It showed US$20.11 of actual
+spend against the US$30 limit, with a forecast of US$24.39. The instance
+accounted for only about US$4 of that, which I computed from the hours
+since launch and the rates above. The file above has no `CostFilters`
+field, so the budget measures the whole account and not this server. The
+alert at 80 percent (US$24) will therefore respond to other charges as
+well. I did not find the source of the other US$16, and I did not test a
+filtered budget. If the alert should follow one server, add a cost filter
+and test that it narrows the figure before relying on it.
+
 ## Step 2: Encrypt new volumes by default
 
 The EBS documentation does not say that `Encrypted=true` in a
@@ -840,13 +850,45 @@ page still returned HTTP 200. The `UPSERT` action creates the record when
 it does not exist and replaces it when it does, so reading the zone first
 matters.
 
+## Checks five days later
+
+On 14 December I read the state of every resource again, using only
+read-only commands. The table gives each result.
+
+| Item | Command | Result |
+|:-----|:--------|:-------|
+| Instance | `describe-instances` | running, `t3.small` |
+| Root volume | `describe-volumes` | 30 GB `gp3`, encrypted, in use |
+| Metadata service | `describe-instances`, `MetadataOptions` | tokens required |
+| Termination protection | `describe-instance-attribute` | on |
+| Firewall | `describe-security-groups` | 80 and 443 open; 443 UDP open; 22 limited to one address |
+| DNS | `list-resource-record-sets` | one `A` record, TTL 300, to the Elastic IP |
+| Default encryption | `get-ebs-encryption-by-default` | `true` |
+| Snapshots | `describe-snapshots` | none |
+| SSH from the operator's machine | `ssh` | works, so the address in the rule has not changed |
+| Pending reboot | `/var/run/reboot-required` | present, for `libc6` and `dbus` |
+| Upgradable packages | `apt list --upgradable` | 18 |
+| Swap | `swapon --show` | none, on a host with 1.9 GB of memory |
+
+Two of these rows need action. The unattended upgrades install security
+patches but do not reboot the machine, so the new `libc6` is not in use
+until someone reboots. A reboot takes a few minutes, and the containers
+restart on their own because of the restart policy. The missing swap
+means that a memory spike can kill the app container instead of slowing
+it. I have not changed either one.
+
+There are no snapshots, so losing the volume loses the certificate and
+the password hashes that live only on the server. Everything else comes
+back from the repository and a rebuild.
+
 ## What this section does not show
 
 - The reverse proxy, the certificate and the password prompt are covered
   in the companion post on [Hosting a Shiny App in
   Production](../cln-shiny-docker-caddy-hosting/), which is updated
   separately.
-- The cost of the first month is an estimate, not a measured bill.
+- The cost of the first month is an estimate. The budget reading above is
+  account-wide, so it is not a measured bill for the server either.
 - Whether the account is on the newer AWS free plan is unresolved: the
   plan-state API returned 'Missing data for account', and the two AWS pages
   read disagree on when credits expire.
@@ -1138,7 +1180,7 @@ efficient for any repeated provisioning.
 | jq | 1.6+ |
 | Homebrew | 4.x |
 | AWS CLI (Method C) | 2.x, run 2026-12-09 |
-| Last verified | Methods A and B: 2026-05-17; Method C: 2026-12-09 |
+| Last verified | Methods A and B: 2026-05-17; Method C: 2026-12-09, state re-read 2026-12-14 |
 
 The scripts in this post do not require R or Quarto. They require macOS or
 Linux with bash, Homebrew (macOS) for AWS CLI installation, an active AWS
